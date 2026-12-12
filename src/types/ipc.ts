@@ -10,7 +10,7 @@ export interface FilterParams {
   libraryPath?: string[];
   /** 고른 읽음 상태 구간들. 비었으면 전체 */
   readStatus?: ReadStatus[];
-  sortBy?: string; // title, added_at, file_mtime, last_read_at, artists, page_count, hitomi_id, random
+  sortBy?: string; // SORTABLE_COLUMNS (bookHandler.ts)
   sortOrder?: "asc" | "desc";
   isFavorite?: boolean;
   offlineStatus?: "all" | "online" | "offline";
@@ -372,7 +372,7 @@ export interface IpcChannels {
     request: string; // folderPath
     response: {
       success: boolean;
-      data?: { bookCount: number; lastScanned: string };
+      data?: { bookCount: number; lastScanned: string | null };
       error?: unknown;
     };
   };
@@ -673,11 +673,12 @@ export interface IpcChannels {
       error?: string;
     };
   };
-  "get-gallery-image-urls": {
+  /** 페이지별 가로세로. 받기 전에 자리 높이를 잡는 데 쓴다 */
+  "get-gallery-page-sizes": {
     request: number; // galleryId
     response: {
       success: boolean;
-      data?: string[];
+      data?: { width: number; height: number }[];
       error?: string;
     };
   };

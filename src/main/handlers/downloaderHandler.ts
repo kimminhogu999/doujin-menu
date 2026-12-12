@@ -4,7 +4,7 @@ import { SortType } from "node-hitomi";
 import path from "path";
 import { pathToFileURL } from "url";
 import { console } from "../main.js";
-import { sendTo } from "../utils/broadcast.js";
+import { broadcast } from "../utils/broadcast.js";
 import { buildGalleryDownloadPath } from "../utils/index.js";
 import { store as configStore } from "./configHandler.js";
 import { finalizeDownload } from "../services/download/finalize.js";
@@ -17,6 +17,7 @@ import {
   toDownloadNameSource,
   toGalleryDto,
 } from "../services/hitomi/gallery.js";
+import { remotePages } from "../services/hitomi/remotePages.js";
 import { parseTags } from "../services/hitomi/tags.js";
 import type { Tag } from "node-hitomi";
 
@@ -286,35 +287,29 @@ export const handleGetGalleryDetails = async (galleryId: number) => {
   }
 };
 
-export const handleGetGalleryImageUrls = async (galleryId: number) => {
+export const handleGetGalleryPageSizes = async (galleryId: number) => {
   try {
-    const gallery = await hitomi.galleries.retrieve(galleryId);
-
-    return { success: true, data: await resolveImageUrls(gallery) };
+    return { success: true, data: await remotePages.getPageSizes(galleryId) };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    console.error(`Error getting image URLs for gallery ${galleryId}:`, error);
+    console.error(`Error getting page sizes for gallery ${galleryId}:`, error);
     return { success: false, error: message };
   }
 };
 
-export const handleDownloadGallery = async (
-  event: Electron.IpcMainInvokeEvent,
-  {
-    galleryId,
-    downloadPath,
-    queueId,
-    shouldCancel,
-  }: {
-    galleryId: number;
-    downloadPath: string;
-    queueId?: number;
-    shouldCancel?: () => boolean; // 취소 확인 함수
-  },
-) => {
-  const webContents = event.sender;
+export const handleDownloadGallery = async ({
+  galleryId,
+  downloadPath,
+  queueId,
+  shouldCancel,
+}: {
+  galleryId: number;
+  downloadPath: string;
+  queueId?: number;
+  shouldCancel?: () => boolean; // 취소 확인 함수
+}) => {
   try {
-    sendTo(webContents, "download-progress", {
+    broadcast("download-progress", {
       galleryId,
       status: "starting",
     });
@@ -373,7 +368,7 @@ export const handleDownloadGallery = async (
       },
       shouldCancel,
       onProgress: async (downloaded, total) => {
-        sendTo(webContents, "download-progress", {
+        broadcast("download-progress", {
           galleryId,
           status: "progress",
           progress: Math.round((downloaded / total) * 100),
@@ -399,7 +394,7 @@ export const handleDownloadGallery = async (
 
     await finalizeDownload(galleryDownloadPath);
 
-    sendTo(webContents, "download-progress", {
+    broadcast("download-progress", {
       galleryId,
       status: "completed",
     });
@@ -408,7 +403,7 @@ export const handleDownloadGallery = async (
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     console.error(`Error downloading gallery ${galleryId}:`, error);
-    sendTo(webContents, "download-progress", {
+    broadcast("download-progress", {
       galleryId,
       status: "failed",
       error: message,
@@ -491,13 +486,12 @@ export async function registerDownloaderHandlers() {
   ipcMain.handle("get-gallery-details", (_event, galleryId) =>
     handleGetGalleryDetails(galleryId),
   );
-  // 갤러리 이미지 URL 목록 조회 핸들러
-  ipcMain.handle("get-gallery-image-urls", (_event, galleryId) =>
-    handleGetGalleryImageUrls(galleryId),
+  ipcMain.handle("get-gallery-page-sizes", (_event, galleryId) =>
+    handleGetGalleryPageSizes(galleryId),
   );
   // 작품 다운로드 핸들러
-  ipcMain.handle("download-gallery", (event, params) =>
-    handleDownloadGallery(event, params),
+  ipcMain.handle("download-gallery", (_event, params) =>
+    handleDownloadGallery(params),
   );
   // 임시 썸네일 다운로드 핸들러
   ipcMain.handle("download-temp-thumbnail", (_event, params) =>

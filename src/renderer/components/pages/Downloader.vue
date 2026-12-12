@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import * as api from "@/api";
 import { ipcRenderer } from "@/api";
-import type { DownloadProgressEvent } from "../../../types/ipc";
 import HelpDialog from "@/components/common/HelpDialog.vue";
 import SmartSearchInput from "@/components/common/SmartSearchInput.vue";
 import {
@@ -29,7 +28,9 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { useBookOwnership } from "@/composables/useBookOwnership";
 import { useGalleryDelete } from "@/composables/useGalleryDelete";
+import { useGallerySelection } from "@/composables/useGallerySelection";
 import { useKeybindings } from "@/composables/useKeybindings";
 import {
   runWhenReady,
@@ -57,28 +58,36 @@ import {
   shouldShowSkeleton,
 } from "@/lib/virtualList";
 import { listRowEstimate } from "@/lib/cardLayout";
+import { resolveCardStatus } from "@/lib/galleryCard";
+import {
+  clampRange,
+  collectRange,
+  RANGE_LIMIT,
+  resolveClickAction,
+  type GalleryChunk,
+  type SelectionEntry,
+} from "@/lib/gallerySelection";
 import { LANGUAGE_OPTIONS, withLanguage } from "@/lib/subscriptionQuery";
+import { useDownloaderSessionStore } from "@/store/downloaderSessionStore";
 import { useDownloadQueueStore } from "@/store/downloadQueueStore";
+import { useGalleryStatusStore } from "@/store/galleryStatusStore";
 import { useSubscriptionStore } from "@/store/subscriptionStore";
 import { useUiStore } from "@/store/uiStore";
 import { IS_REMOTE } from "@/lib/runtime";
 import { Icon } from "@iconify/vue";
-import {
-  keepPreviousData,
-  useQueries,
-  useQuery,
-  useQueryClient,
-} from "@tanstack/vue-query";
+import { storeToRefs } from "pinia";
+import { useQueries, useQuery, useQueryClient } from "@tanstack/vue-query";
 import { useVirtualizer } from "@tanstack/vue-virtual";
 import { useThrottleFn } from "@vueuse/core";
 import type { GalleryDto } from "@/../types/ipc";
 import { AcceptableValue } from "reka-ui";
 import {
   computed,
+  nextTick,
   onActivated,
+  onDeactivated,
   onMounted,
   onUnmounted,
-  reactive,
   ref,
   watch,
 } from "vue";
@@ -90,6 +99,7 @@ import PageToolbar from "../layout/PageToolbar.vue";
 import BlacklistTagPopover from "../feature/downloader/BlacklistTagPopover.vue";
 import GalleryPreviewDialog from "../feature/downloader/GalleryPreviewDialog.vue";
 import GalleryRowCard from "../feature/downloader/GalleryRowCard.vue";
+import GallerySelectionBar from "../feature/downloader/GallerySelectionBar.vue";
 import GalleryThumbnailCard from "../feature/downloader/GalleryThumbnailCard.vue";
 import PageHeader from "../layout/PageHeader.vue";
 import SubscriptionToolbar from "../feature/downloader/SubscriptionToolbar.vue";
@@ -173,15 +183,16 @@ const dismissDownloadPathWarning = async () => {
   });
 };
 
-// 각 갤러리 ID별 다운로드 상태를 저장하는 객체
-const downloadStatuses = reactive<{
-  [key: number]: { status: string; progress?: number; error?: string };
-}>({});
-
+const galleryStatusStore = useGalleryStatusStore();
+const downloadStatuses = galleryStatusStore.downloadStatuses;
 const downloadQueueStore = useDownloadQueueStore();
+
 const subscriptionStore = useSubscriptionStore();
 
-const searchKey = ref(0); // 검색 트리거를 위한 키
+// 조회 중인 탭·검색 조건은 뷰어에 다녀와도 남도록 스토어가 들고 있다
+const { activeTab, searchKey, committedSearch } = storeToRefs(
+  useDownloaderSessionStore(),
+);
 const blacklistTags = ref<string[]>([]);
 
 // 미리보기 다이얼로그 관련 상태
@@ -191,13 +202,6 @@ const selectedGallery = ref<GalleryDto>();
 /** 현재 보고 있는 PAGE 단위 구간 (0-based). offset·shownCount는 여기서 유도된다 */
 const currentPage = ref(0);
 
-/**
- * 검색 / 구독 탭. 툴바만 갈리고 결과 목록은 두 탭이 공유한다.
- *
- * get-subscription-feed의 응답 모양을 search-galleries와 같게 맞춰 두었기 때문에
- * (total·generation 포함) 청크·가상 스크롤·좌표계 로직을 그대로 쓴다.
- */
-const activeTab = ref<"search" | "subscription">("search");
 const isSubscriptionTab = computed(() => activeTab.value === "subscription");
 
 /** 구독 피드 재조회 트리거. 폴링 결과가 오거나 수동 새로고침을 하면 올린다 */
@@ -222,19 +226,6 @@ const isSourceReady = computed(
 const finalSearchQuery = computed(() =>
   withLanguage(downloaderLanguage.value, searchQuery.value),
 );
-
-/**
- * 검색 버튼을 누른 시점의 조회 조건. 모든 조회는 이것만 읽는다.
- *
- * queryFn이 입력값을 직접 읽으면 검색어가 queryKey에 없는데 값만 바뀌므로, 그
- * 뒤에 새로 페칭되는 청크만 새 검색어로 조회되어 한 화면에 두 검색 결과가
- * 섞인다. queryKey에 검색어를 넣으면 타이핑 한 글자마다 재검색이 되므로, 키에
- * 넣는 대신 버튼을 누른 시점에 값을 못박는다.
- */
-const committedSearch = ref<{
-  query: string;
-  popularity: typeof downloaderPopularity.value;
-}>({ query: "", popularity: "" });
 
 /**
  * 입력값이 아직 조회에 반영되지 않은 상태. 다른 화면은 고치는 즉시 걸러지는데
@@ -324,62 +315,66 @@ const activeChunks = computed(() => {
   );
 });
 
+/**
+ * 청크 하나의 조회 옵션. 화면에 보이는 청크(useQueries)와 Shift 범위 선택이
+ * 채워 넣는 청크(ensureQueryData)가 같은 캐시 칸을 쓰도록 한 곳에서 만든다.
+ */
+const chunkQueryOptions = (chunkIndex: number) => ({
+  // 탭 식별자가 없으면 두 탭이 같은 캐시 칸을 쓴다. staleTime 안이면
+  // queryFn이 호출조차 되지 않아 검색 결과가 구독 탭 자리에 그대로 뜬다
+  queryKey: [
+    "gallery-chunk",
+    activeTab.value,
+    sourceKey.value,
+    generation.value,
+    chunkIndex,
+  ],
+  queryFn: async () => {
+    const result = isSubscriptionTab.value
+      ? await ipcRenderer.invoke("get-subscription-feed", {
+          start: chunkIndex * CHUNK_SIZE,
+          count: CHUNK_SIZE,
+        })
+      : await ipcRenderer.invoke("search-galleries", {
+          searchQuery: committedSearch.value.query,
+          popularityOrderBy: committedSearch.value.popularity,
+          start: chunkIndex * CHUNK_SIZE,
+          count: CHUNK_SIZE,
+        });
+    if (!result.success || !result.data) {
+      throw new Error(result.error || "목록을 불러오지 못했습니다");
+    }
+
+    const detailResults = (await Promise.all(
+      result.data.map((id: number) =>
+        ipcRenderer.invoke("get-gallery-details", id),
+      ),
+    )) as {
+      success: boolean;
+      data: GalleryDto;
+    }[];
+
+    const galleries = detailResults
+      .filter((res) => res.success)
+      .map((res) => res.data);
+
+    return {
+      chunkIndex,
+      galleries,
+      // 조용히 사라진 항목 수. 배너로 알려주고 다시 시도할 수 있게 합니다.
+      failedCount: detailResults.length - galleries.length,
+    };
+  },
+  // 기본값(staleTime 0)이면 청크가 화면에 다시 들어올 때마다 백그라운드
+  // refetch가 돕니다. 위아래로 10회만 왕복해도 수백 번의 IPC가 됩니다.
+  staleTime: 5 * 60 * 1000,
+  gcTime: 10 * 60 * 1000,
+  refetchOnWindowFocus: false,
+  retry: 1,
+});
+
 const chunkQueries = useQueries({
-  queries: computed(() =>
-    activeChunks.value.map((chunkIndex) => ({
-      // 탭 식별자가 없으면 두 탭이 같은 캐시 칸을 쓴다. staleTime 안이면
-      // queryFn이 호출조차 되지 않아 검색 결과가 구독 탭 자리에 그대로 뜬다
-      queryKey: [
-        "gallery-chunk",
-        activeTab.value,
-        sourceKey.value,
-        generation.value,
-        chunkIndex,
-      ],
-      queryFn: async () => {
-        const result = isSubscriptionTab.value
-          ? await ipcRenderer.invoke("get-subscription-feed", {
-              start: chunkIndex * CHUNK_SIZE,
-              count: CHUNK_SIZE,
-            })
-          : await ipcRenderer.invoke("search-galleries", {
-              searchQuery: committedSearch.value.query,
-              popularityOrderBy: committedSearch.value.popularity,
-              start: chunkIndex * CHUNK_SIZE,
-              count: CHUNK_SIZE,
-            });
-        if (!result.success || !result.data) {
-          throw new Error(result.error || "목록을 불러오지 못했습니다");
-        }
-
-        const detailResults = (await Promise.all(
-          result.data.map((id: number) =>
-            ipcRenderer.invoke("get-gallery-details", id),
-          ),
-        )) as {
-          success: boolean;
-          data: GalleryDto;
-        }[];
-
-        const galleries = detailResults
-          .filter((res) => res.success)
-          .map((res) => res.data);
-
-        return {
-          chunkIndex,
-          galleries,
-          // 조용히 사라진 항목 수. 배너로 알려주고 다시 시도할 수 있게 합니다.
-          failedCount: detailResults.length - galleries.length,
-        };
-      },
-      // 기본값(staleTime 0)이면 청크가 화면에 다시 들어올 때마다 백그라운드
-      // refetch가 돕니다. 위아래로 10회만 왕복해도 수백 번의 IPC가 됩니다.
-      staleTime: 5 * 60 * 1000,
-      gcTime: 10 * 60 * 1000,
-      refetchOnWindowFocus: false,
-      retry: 1,
-    })),
-  ),
+  queries: computed(() => activeChunks.value.map(chunkQueryOptions)),
 });
 
 /**
@@ -443,10 +438,8 @@ const retryFailedDetails = () => {
   });
 };
 
-// 라이브러리 보유 여부. 화면에 있는 ID를 모아 한 번에 묻는다. 갤러리 상세와
-// 쿼리 키를 분리해야 보유 여부만 다시 조회할 때 상세 30건이 딸려오지 않는다.
-// 상세보기의 연관 작품·언어판도 같은 조회에 얹어야 다운로드 완료 재조회와 삭제
-// 보정값이 그쪽에도 똑같이 적용된다.
+// 라이브러리 보유 여부. 갤러리 상세와 쿼리 키를 분리해야 보유 여부만 다시 조회할
+// 때 상세 30건이 딸려오지 않는다. 상세보기의 연관 작품·언어판도 같은 조회에 얹는다
 const previewExtraIds = ref<number[]>([]);
 const galleryIds = computed(() => [
   ...new Set([
@@ -455,50 +448,199 @@ const galleryIds = computed(() => [
   ]),
 ]);
 
-const { data: bookExistsMap } = useQuery({
-  queryKey: ["downloader-book-exists", galleryIds],
-  // id가 늘 때마다 키가 바뀌므로, 응답 전까지 앞 결과를 들고 있어야 보유 배지가
-  // 깜빡이지 않는다
-  placeholderData: keepPreviousData,
-  queryFn: async () => {
-    const result = await ipcRenderer.invoke(
-      "check-books-exist-by-hitomi-ids",
-      galleryIds.value,
-    );
-    return result.success ? (result.data ?? {}) : {};
-  },
-  enabled: computed(() => galleryIds.value.length > 0),
-  staleTime: 30 * 1000,
-});
-
-/**
- * 보유 여부 재조회. `refetch`는 지금 키 하나만 다시 받는데, 상세보기에서 옮겨
- * 다니면 키가 바뀌어 앞서 쓰던 키의 캐시가 남는다. 그 상태로 돌아가면 방금 받은
- * 책이 30초 동안 미보유로 보이므로 키 전체를 무효화한다.
- */
-const refetchBookExists = () =>
-  queryClient.invalidateQueries({ queryKey: ["downloader-book-exists"] });
-
-/**
- * 배치 조회 결과보다 우선하는 로컬 보정값. 삭제 직후 재조회 응답이 오기 전까지
- * "보유중" 배지가 잠깐 더 보이는 사이를 메운다.
- */
-const bookIdOverrides = reactive<Record<number, number | null>>({});
-
-const resolveBookId = (galleryId: number): number | null => {
-  if (galleryId in bookIdOverrides) return bookIdOverrides[galleryId];
-  return bookExistsMap.value?.[galleryId] ?? null;
-};
+const { resolveBookId } = useBookOwnership(galleryIds);
 
 const handleSelectGallery = (gallery: GalleryDto) => {
   selectedGallery.value = gallery;
 };
 
+// 다중 선택. 여러 작품을 골라 한 번에 큐에 넣는다
+const {
+  entries: selectedEntries,
+  anchor: selectionAnchor,
+  count: selectedCount,
+  isSelecting,
+  isSelected,
+  toggle: toggleSelection,
+  addMany: addToSelection,
+  remove: removeFromSelection,
+  clear: resetSelection,
+  resetAnchor,
+  ordered: orderedSelection,
+} = useGallerySelection();
+
+/** 받을 수 있는 상태인지. 보유중이거나 큐에 있는 작품은 고를 수 없다 */
+const isIdle = (galleryId: number, bookId: number | null) =>
+  resolveCardStatus({
+    bookId,
+    status: downloadStatuses[galleryId]?.status ?? "idle",
+  }).kind === "idle";
+
+const isSelectable = (gallery: GalleryDto) =>
+  isIdle(gallery.id, resolveBookId(gallery.id));
+
+/**
+ * 선택이 비워질 때마다 올린다. 범위를 불러오는 사이에 검색이 바뀌면 그 응답은
+ * 옛 목록의 것이라 버려야 한다.
+ */
+let selectionEpoch = 0;
+const isRangeLoading = ref(false);
+
+const clearSelection = () => {
+  selectionEpoch += 1;
+  resetSelection();
+};
+
+// 고른 뒤에 상태가 바뀐 작품은 뺀다. 카드의 다운로드 버튼으로 먼저 받았거나,
+// 보유 여부 조회가 늦게 돌아와 이미 있는 책으로 밝혀진 경우다
+watch(
+  () =>
+    [...selectedEntries.value.keys()].filter(
+      (id) => !isIdle(id, resolveBookId(id)),
+    ),
+  (stale) => {
+    if (stale.length > 0) removeFromSelection(stale);
+  },
+);
+
+/** 상세 조회는 작품마다 요청이 나가므로 청크를 한꺼번에 다 열지 않는다 */
+const RANGE_CHUNK_CONCURRENCY = 2;
+
+const loadChunks = async (chunkIndexes: number[]) => {
+  const chunks: GalleryChunk[] = [];
+  for (let i = 0; i < chunkIndexes.length; i += RANGE_CHUNK_CONCURRENCY) {
+    const batch = await Promise.all(
+      chunkIndexes
+        .slice(i, i + RANGE_CHUNK_CONCURRENCY)
+        .map((chunkIndex) =>
+          queryClient.ensureQueryData(chunkQueryOptions(chunkIndex)),
+        ),
+    );
+    chunks.push(...batch);
+  }
+  return chunks;
+};
+
+/**
+ * 기준 카드부터 누른 카드까지 고른다.
+ *
+ * 화면에 올라와 있는 것만 잡으면 안 된다. 목록은 보이는 구간만 불러오므로,
+ * 스크롤바를 끌어 건너뛴 구간은 비어 있고 그 자리만 선택이 빠진 채 남는다.
+ */
+const selectRange = async (target: SelectionEntry) => {
+  const anchor = selectionAnchor.value;
+  if (!anchor || isRangeLoading.value) return;
+
+  const { start, end, truncated } = clampRange(anchor.index, target.index);
+  const epoch = selectionEpoch;
+  isRangeLoading.value = true;
+  try {
+    const chunks = await loadChunks(chunksForRange(start, end, CHUNK_SIZE));
+    if (epoch !== selectionEpoch) return;
+
+    const entries = collectRange(chunks, start, end, CHUNK_SIZE);
+
+    // 차단 태그를 바꾸거나 구독 폴링이 돌면 목록이 밀려 기준 인덱스가 다른
+    // 작품을 가리킨다. 그대로 잡으면 엉뚱한 범위가 선택된다
+    const anchorStillThere = entries.some(
+      (entry) => entry.index === anchor.index && entry.gallery.id === anchor.id,
+    );
+    if (!anchorStillThere) {
+      resetAnchor();
+      if (isSelectable(target.gallery)) toggleSelection(target);
+      return;
+    }
+
+    // 범위에는 화면 밖 작품이 섞여 있어 보유 여부를 따로 묻는다
+    const ownership = await ipcRenderer.invoke(
+      "check-books-exist-by-hitomi-ids",
+      entries.map((entry) => entry.gallery.id),
+    );
+    if (epoch !== selectionEpoch) return;
+    if (!ownership.success) {
+      throw new Error(ownership.error || "보유 여부를 확인하지 못했습니다");
+    }
+
+    const ownedBookIds = ownership.data ?? {};
+    const overrides = galleryStatusStore.bookIdOverrides;
+    addToSelection(
+      entries.filter(({ gallery }) =>
+        isIdle(
+          gallery.id,
+          gallery.id in overrides
+            ? overrides[gallery.id]
+            : (ownedBookIds[gallery.id] ?? null),
+        ),
+      ),
+    );
+
+    if (truncated) {
+      toast.warning(
+        `범위 선택은 한 번에 ${RANGE_LIMIT.toLocaleString("ko-KR")}개까지입니다.`,
+      );
+    }
+  } catch (err) {
+    if (epoch !== selectionEpoch) return;
+    toast.error("범위를 불러오지 못했습니다.", {
+      description: err instanceof Error ? err.message : String(err),
+    });
+  } finally {
+    isRangeLoading.value = false;
+  }
+};
+
+const handleToggleSelect = (
+  gallery: GalleryDto,
+  localIndex: number,
+  range: boolean,
+) => {
+  const entry = { index: offset.value + localIndex, gallery };
+  const action = resolveClickAction({
+    range,
+    hasAnchor: selectionAnchor.value !== null,
+    selectable: isSelectable(gallery),
+  });
+
+  if (action === "toggle") toggleSelection(entry);
+  else if (action === "range") void selectRange(entry);
+};
+
+const isEnqueuing = ref(false);
+
+const downloadSelected = async () => {
+  if (isEnqueuing.value || selectedCount.value === 0) return;
+  if (!downloadPath.value) {
+    toast.error("다운로드 폴더를 먼저 지정해주세요.");
+    return;
+  }
+
+  isEnqueuing.value = true;
+  try {
+    const { added, failed } = await downloadQueueStore.addManyToQueue(
+      orderedSelection().map((gallery) => ({
+        galleryId: gallery.id,
+        galleryTitle: gallery.title.display,
+        galleryArtist: gallery.artists?.[0],
+        thumbnailUrl: gallery.thumbnailUrl,
+        downloadPath: downloadPath.value,
+      })),
+    );
+    clearSelection();
+
+    if (failed === 0) {
+      toast.success(`${added}개를 다운로드 큐에 추가했습니다.`);
+    } else if (added === 0) {
+      toast.error(`${failed}개를 큐에 추가하지 못했습니다.`);
+    } else {
+      toast.warning(`${added}개를 큐에 추가했고 ${failed}개는 실패했습니다.`);
+    }
+  } finally {
+    isEnqueuing.value = false;
+  }
+};
+
 const handleBookDeleted = (galleryId: number) => {
-  // 삭제된 책의 다운로드 상태 초기화
-  delete downloadStatuses[galleryId];
-  bookIdOverrides[galleryId] = null;
-  refetchBookExists();
+  galleryStatusStore.markDeleted(galleryId);
 };
 
 // 삭제 다이얼로그는 카드가 아니라 페이지가 들고 있습니다.
@@ -510,14 +652,25 @@ const {
   confirmDelete,
 } = useGalleryDelete(handleBookDeleted);
 
-// 다운로더 단축키 등록 (미리보기 토글)
-useKeybindings("downloader", {
-  "downloader:preview-toggle": () => {
-    if (selectedGallery.value) {
-      isPreviewDialogOpen.value = !isPreviewDialogOpen.value;
-    }
+/** 화면에 떠 있는지. keep-alive라 다른 페이지에 있어도 단축키 리스너가 남는다 */
+const isPageActive = ref(true);
+
+useKeybindings(
+  "downloader",
+  {
+    "downloader:preview-toggle": () => {
+      if (selectedGallery.value) {
+        isPreviewDialogOpen.value = !isPreviewDialogOpen.value;
+      }
+    },
+    "downloader:clear-selection": () => {
+      // 고른 게 없으면 넘겨서 레이아웃의 창 최소화가 걸리게 한다
+      if (!isSelecting.value) return false;
+      clearSelection();
+    },
   },
-});
+  { enabled: () => isPageActive.value, capture: true },
+);
 
 /**
  * 설정을 다시 읽는다. 이 화면은 keep-alive라 onMounted가 한 번만 돌아서, 설정
@@ -633,115 +786,25 @@ watch(
   },
 );
 
-// 큐 상태를 downloadStatuses에 반영하는 함수
-const syncQueueToStatuses = () => {
-  // 완료 행은 카드 상태에 반영하지 않는다. 보유 여부는 Book만 근거로 삼는다
-  const activeQueue = downloadQueueStore.queue.filter(
-    (item) => item.status !== "completed",
-  );
-  const queueGalleryIds = new Set(activeQueue.map((item) => item.gallery_id));
-
-  // 진행 중이 아닌 항목 제거. completed는 방금 끝나 책 조회를 기다리는 값이다
-  Object.keys(downloadStatuses).forEach((galleryIdStr) => {
-    const galleryId = Number(galleryIdStr);
-    if (
-      !queueGalleryIds.has(galleryId) &&
-      downloadStatuses[galleryId]?.status !== "completed"
-    ) {
-      delete downloadStatuses[galleryId];
-    }
-  });
-
-  // 큐에 있는 항목들을 downloadStatuses에 업데이트
-  activeQueue.forEach((queueItem) => {
-    // 큐의 상태를 downloadStatuses에 매핑
-    let mappedStatus: string = queueItem.status;
-
-    // downloading -> progress로 매핑
-    if (queueItem.status === "downloading") {
-      mappedStatus = "progress";
-    }
-
-    if (queueItem.gallery_id === null) return;
-
-    downloadStatuses[queueItem.gallery_id] = {
-      status: mappedStatus,
-      progress: queueItem.progress,
-      error: queueItem.error_message,
-    };
-  });
-};
-
-/**
- * 다운로드 진행 상황 수신. 완료 토스트의 제목은 화면 목록이 아니라 큐에서
- * 찾는다 — 멀리 스크롤했거나 다시 검색했으면 목록에서는 못 찾는다.
- */
-const handleDownloadProgress = (
-  _event: Electron.IpcRendererEvent,
-  { galleryId, status, progress, error }: DownloadProgressEvent,
-) => {
-  downloadStatuses[galleryId] = { status, progress, error };
-
-  if (status === "completed") {
-    // 다시 받은 경우 예전 삭제 보정값이 남아 있으면 안 됩니다
-    delete bookIdOverrides[galleryId];
-    void refetchBookExists().finally(() => {
-      if (downloadStatuses[galleryId]?.status === "completed") {
-        delete downloadStatuses[galleryId];
-      }
-    });
-
-    const queued = downloadQueueStore.queue.find(
-      (item) => item.gallery_id === galleryId,
-    );
-    const title =
-      queued?.gallery_title ??
-      loadedGalleries.value.find((gallery) => gallery.id === galleryId)?.title
-        .display;
-
-    toast.success(
-      title
-        ? `${title}이(가) 다운로드되었습니다.`
-        : "다운로드가 완료되었습니다.",
-    );
-  }
-};
-
-// 큐 업데이트 이벤트 수신 (큐 상태가 변경되면 downloadStatuses에 반영)
-const handleQueueUpdated = () => {
-  downloadQueueStore.fetchQueue().then(() => {
-    syncQueueToStatuses();
-  });
-};
-
 onMounted(() => {
-  // 다운로드 큐 store 초기화
-  downloadQueueStore.initialize();
-
-  // 초기 큐 상태 동기화
-  syncQueueToStatuses();
-
-  ipcRenderer.on("download-progress", handleDownloadProgress);
-  ipcRenderer.on("download-queue-updated", handleQueueUpdated);
-
+  galleryStatusStore.start();
   loadDownloaderConfig();
+});
+
+onDeactivated(() => {
+  isPageActive.value = false;
 });
 
 onActivated(() => {
+  isPageActive.value = true;
   loadDownloaderConfig();
   // keep-alive라 다른 화면에서 책을 지우거나 스캔해도 이 캐시는 그대로 남는다
-  if (galleryIds.value.length > 0) void refetchBookExists();
+  if (galleryIds.value.length > 0) void galleryStatusStore.refetchOwnership();
 });
 
 onUnmounted(() => {
-  // 등록한 리스너를 반드시 해제합니다. keep-alive라 평소엔 안 드러나지만
-  // 남겨두면 화면이 다시 만들어질 때마다 중복 수신이 쌓입니다.
-  ipcRenderer.off("download-progress", handleDownloadProgress);
-  ipcRenderer.off("download-queue-updated", handleQueueUpdated);
-
   cancelPendingScroll?.();
   resizeObserver?.disconnect();
-  downloadQueueStore.cleanup();
 });
 
 const handleSearch = () => {
@@ -755,6 +818,7 @@ const handleSearch = () => {
   currentPage.value = 0;
   visibleAbsRange.value = null;
   hasRenderedList.value = false;
+  clearSelection();
   searchKey.value++;
 };
 
@@ -769,6 +833,15 @@ watch(activeTab, async (tab) => {
   currentPage.value = 0;
   visibleAbsRange.value = null;
   hasRenderedList.value = false;
+  clearSelection();
+  // 스켈레톤을 거치지 않는 전환에서는 앞 탭의 스크롤 위치가 그대로 남는다
+  if (scrollerRef.value) scrollerRef.value.scrollTop = 0;
+
+  // 옮겨 간 탭의 첫 청크가 캐시에 있으면 "목록이 생겼다"는 변화가 없어
+  // hasRenderedList를 켜는 watch가 돌지 않는다. 여기서 직접 확인하지 않으면
+  // 스켈레톤에서 멈춘다
+  await nextTick();
+  if (loadedGalleries.value.length > 0) hasRenderedList.value = true;
 
   if (tab !== "subscription") return;
 
@@ -1158,7 +1231,10 @@ useIndexScrollRestoration({
       index: range.startIndex * activeCols.value,
     };
   },
-  ready: () => Boolean(getActiveVirtualizer()) && shownCount.value > 0,
+  // 스켈레톤이 떠 있는 동안은 스크롤러 높이가 한 화면 남짓이라, 그때 옮기면
+  // 목표가 그 높이로 잘린 채 목록이 그려진다
+  ready: () =>
+    Boolean(getActiveVirtualizer()) && shownCount.value > 0 && !isLoading.value,
   restore: (saved) => {
     currentPage.value = clampPage(saved.page, totalCount.value);
     scrollToIndexWhenReady(saved.index);
@@ -1251,6 +1327,24 @@ useSearchPersistence(searchQuery, "downloader-search-query");
                 다운로드 경로는 헤더의 폴더 버튼이나 설정에서 바꿀 수 있습니다.
               </li>
               <li>다운로드 진행 상황은 각 작품 카드에서 확인할 수 있습니다.</li>
+            </ul>
+            <h3 class="text-foreground text-base font-semibold">
+              여러 작품 한 번에 받기
+            </h3>
+            <ul class="list-inside list-disc">
+              <li>
+                카드에 마우스를 올리면 나오는 체크박스를 누르거나
+                <kbd>Ctrl</kbd>+클릭으로 작품을 고릅니다. 휴대폰에서는 카드를
+                길게 누릅니다.
+              </li>
+              <li>
+                한 작품을 고른 뒤 다른 작품을 <kbd>Shift</kbd>+클릭하면 그
+                사이가 모두 선택됩니다.
+              </li>
+              <li>
+                화면 아래에 나오는 바에서 고른 작품을 한 번에 다운로드 큐에
+                넣습니다. 이미 가지고 있거나 받는 중인 작품은 고를 수 없습니다.
+              </li>
             </ul>
             <h3 class="text-foreground text-base font-semibold">차단 태그</h3>
             <ul class="list-inside list-disc">
@@ -1648,6 +1742,21 @@ useSearchPersistence(searchQuery, "downloader-search-query");
                   selectedGallery?.id ===
                   itemAt(row.index * gridMetrics.cols + col - 1)!.id
                 "
+                :checked="
+                  isSelected(itemAt(row.index * gridMetrics.cols + col - 1)!.id)
+                "
+                :selectable="
+                  isSelectable(itemAt(row.index * gridMetrics.cols + col - 1)!)
+                "
+                :selecting="isSelecting"
+                @toggle-select="
+                  (gallery, range) =>
+                    handleToggleSelect(
+                      gallery,
+                      row.index * gridMetrics.cols + col - 1,
+                      range,
+                    )
+                "
                 @select-gallery="handleSelectGallery"
                 @preview-gallery="
                   (gallery) => {
@@ -1703,6 +1812,21 @@ useSearchPersistence(searchQuery, "downloader-search-query");
                 :selected="
                   selectedGallery?.id ===
                   itemAt(virtualRow.index * listCols + col - 1)!.id
+                "
+                :checked="
+                  isSelected(itemAt(virtualRow.index * listCols + col - 1)!.id)
+                "
+                :selectable="
+                  isSelectable(itemAt(virtualRow.index * listCols + col - 1)!)
+                "
+                :selecting="isSelecting"
+                @toggle-select="
+                  (gallery, range) =>
+                    handleToggleSelect(
+                      gallery,
+                      virtualRow.index * listCols + col - 1,
+                      range,
+                    )
                 "
                 @select-gallery="handleSelectGallery"
                 @preview-gallery="
@@ -1760,6 +1884,15 @@ useSearchPersistence(searchQuery, "downloader-search-query");
           </p>
         </template>
       </div>
+
+      <GallerySelectionBar
+        v-if="isSelecting"
+        :count="selectedCount"
+        :loading="isRangeLoading"
+        :busy="isEnqueuing"
+        @clear="clearSelection"
+        @download="downloadSelected"
+      />
     </div>
   </div>
 
